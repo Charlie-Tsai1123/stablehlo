@@ -1,6 +1,11 @@
 #include <vector>
 
+#include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Linalg/IR/Linalg.h"
+#include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
+#include "llvm/ADT/STLExtras.h"
+#include <iterator>
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/OperationSupport.h"
 #include "mlir/IR/PatternMatch.h"
@@ -129,6 +134,106 @@ struct V8Pattern : RewritePattern {
   }
 };
 
+
+// Lower only fully overwritten, static identity-indexed pointwise tensors.
+// A destination that is read by the scalar region is intentionally rejected.
+struct V8ElementwisePattern : RewritePattern {
+  explicit V8ElementwisePattern(MLIRContext *ctx)
+      : RewritePattern(MatchAnyOpTypeTag{}, 1, ctx) {}
+
+  LogicalResult matchAndRewrite(Operation *op,
+                                 PatternRewriter &rewriter) const override {
+    if (op->getNumResults() != 1)
+      return failure();
+    auto dst = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+    if (!dst || !dst.hasStaticShape() || dst.getEncoding() ||
+        !isa<FloatType>(dst.getElementType()))
+      return failure();
+    if (isa<linalg::FillOp>(op)) {
+      if (op->getNumOperands() != 2 || op->getOperand(1).getType() != dst)
+        return failure();
+      auto constant = op->getOperand(0).getDefiningOp<arith::ConstantOp>();
+      auto value = constant ? dyn_cast<FloatAttr>(constant.getValue()) : FloatAttr();
+      if (!value || value.getType() != dst.getElementType() ||
+          dst.getNumElements() == 0)
+        return failure();
+      OperationState state(op->getLoc(), "stablehlo.constant");
+      state.addTypes({dst});
+      Attribute scalar = value;
+      state.addAttribute("value", DenseElementsAttr::get(dst, ArrayRef<Attribute>{scalar}));
+      rewriter.replaceOp(op, rewriter.create(state)->getResults());
+      return success();
+    }
+    auto generic = dyn_cast<linalg::GenericOp>(op);
+    if (!generic || generic.getNumDpsInits() != 1 ||
+        generic.getNumDpsInputs() < 1 || generic.getNumDpsInputs() > 2 ||
+        generic.getNumLoops() != dst.getRank() ||
+        generic.getNumParallelLoops() != dst.getRank())
+      return failure();
+    for (AffineMap map : generic.getIndexingMapsArray())
+      if (!map.isIdentity() || map.getNumDims() != dst.getRank())
+        return failure();
+    for (Value v : op->getOperands()) {
+      auto ty = dyn_cast<RankedTensorType>(v.getType());
+      if (!ty || ty.getShape() != dst.getShape() || ty.getEncoding() ||
+          !isa<FloatType>(ty.getElementType()))
+        return failure();
+    }
+    if (op->getOperand(generic.getNumDpsInputs()).getType() != dst ||
+        !llvm::hasSingleElement(op->getRegion(0)))
+      return failure();
+    Block &body = op->getRegion(0).front();
+    if (body.getNumArguments() != op->getNumOperands() ||
+        std::distance(body.begin(), body.end()) != 2 ||
+        !body.getArguments().back().use_empty())
+      return failure();
+    Operation &scalar = body.front();
+    StringRef name = scalar.getName().getStringRef();
+    StringRef target;
+    unsigned arity = 1;
+    if (name == "arith.extf" || name == "arith.truncf")
+      target = "stablehlo.convert";
+    else if (name == "arith.negf") target = "stablehlo.negate";
+    else if (name == "math.exp") target = "stablehlo.exponential";
+    else {
+      arity = 2;
+      if (name == "arith.addf") target = "stablehlo.add";
+      else if (name == "arith.subf") target = "stablehlo.subtract";
+      else if (name == "arith.mulf") target = "stablehlo.multiply";
+      else if (name == "arith.divf") target = "stablehlo.divide";
+      else return failure();
+    }
+    // Do not discard non-default rounding or fast-math settings.
+    for (NamedAttribute attr : scalar.getAttrs()) {
+      if (attr.getName().getValue() != "fastmath")
+        return failure();
+      auto flags = dyn_cast<arith::FastMathFlagsAttr>(attr.getValue());
+      if (!flags || flags.getValue() != arith::FastMathFlags::none)
+        return failure();
+    }
+    if (scalar.getNumOperands() != arity || scalar.getNumResults() != 1 ||
+        scalar.getNumRegions() != 0)
+      return failure();
+    auto yield = dyn_cast<linalg::YieldOp>(body.getTerminator());
+    if (!yield || yield->getNumOperands() != 1 ||
+        yield->getOperand(0) != scalar.getResult(0))
+      return failure();
+    SmallVector<Value> inputs;
+    for (Value v : scalar.getOperands()) {
+      auto arg = dyn_cast<BlockArgument>(v);
+      if (!arg || arg.getOwner() != &body ||
+          arg.getArgNumber() >= generic.getNumDpsInputs())
+        return failure();
+      inputs.push_back(op->getOperand(arg.getArgNumber()));
+    }
+    OperationState state(op->getLoc(), target);
+    state.addOperands(inputs);
+    state.addTypes({dst});
+    rewriter.replaceOp(op, rewriter.create(state)->getResults());
+    return success();
+  }
+};
+
 struct V8Pass
     : PassWrapper<V8Pass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(V8Pass)
@@ -138,7 +243,7 @@ struct V8Pass
   }
 
   StringRef getDescription() const final {
-    return "Convert static Tensor/Linalg shape operations "
+    return "Convert static Tensor/Linalg shape and pointwise operations "
            "to StableHLO";
   }
 
@@ -149,7 +254,7 @@ struct V8Pass
 
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
-    patterns.add<V8Pattern>(&getContext());
+    patterns.add<V8Pattern, V8ElementwisePattern>(&getContext());
 
     if (failed(applyPatternsGreedily(
             getOperation(), std::move(patterns)))) {
@@ -174,7 +279,9 @@ struct V8Pass
     getOperation().walk([&](Operation *op) {
       StringRef name = op->getName().getStringRef();
       if (name.starts_with("tensor.") ||
-          name.starts_with("linalg.")) {
+          name.starts_with("linalg.") || name.starts_with("scf.") ||
+          name.starts_with("tt.") || name.starts_with("tts.") ||
+          name == "builtin.unrealized_conversion_cast") {
         op->emitError("unsupported V8 conversion: ") << name;
         incomplete = true;
       }
