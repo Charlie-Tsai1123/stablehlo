@@ -39,9 +39,9 @@ set(LIBS
         InterpreterOps
         InterpreterPasses
         StablehloLinalgTransforms
-        StablehloTOSATransforms
+        # StablehloTOSATransforms  # V8: disabled
         )
-add_llvm_executable(stablehlo-opt StablehloOptMain.cpp)
+add_llvm_executable(stablehlo-opt StablehloOptMain.cpp V8TensorToStablehlo.cpp)
 llvm_update_compile_flags(stablehlo-opt)
 target_link_libraries(stablehlo-opt PRIVATE ${LIBS})
 

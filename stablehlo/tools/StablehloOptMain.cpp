@@ -19,7 +19,7 @@ limitations under the License.
 #include "mlir/InitAllPasses.h"
 #include "mlir/Tools/mlir-opt/MlirOptMain.h"
 #include "stablehlo/conversions/linalg/transforms/Passes.h"
-#include "stablehlo/conversions/tosa/transforms/Passes.h"
+// V8: TOSA include disabled
 #include "stablehlo/dialect/Register.h"
 #include "stablehlo/reference/InterpreterOps.h"
 #include "stablehlo/reference/InterpreterPasses.h"
@@ -36,7 +36,7 @@ int main(int argc, char** argv) {
   mlir::stablehlo::registerOptimizationPasses();
   mlir::stablehlo::registerStablehloLinalgTransformsPasses();
   mlir::stablehlo::registerInterpreterTransformsPasses();
-  mlir::tosa::registerStablehloTOSATransformsPasses();
+  // V8: TOSA registration disabled
 
   mlir::DialectRegistry registry;
   mlir::registerAllDialects(registry);

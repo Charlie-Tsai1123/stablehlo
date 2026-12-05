@@ -12,4 +12,4 @@
 # limitations under the License.
 
 add_subdirectory(linalg)
-add_subdirectory(tosa)
+# add_subdirectory(tosa)  # V8: disabled
