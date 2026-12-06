@@ -147,15 +147,25 @@ struct V8ElementwisePattern : RewritePattern {
     if (op->getNumResults() != 1)
       return failure();
     auto dst = dyn_cast<RankedTensorType>(op->getResult(0).getType());
-    if (!dst || !dst.hasStaticShape() || dst.getEncoding() ||
-        !isa<FloatType>(dst.getElementType()))
+    auto supported = [](Type t) {
+      return isa<FloatType>(t) || t.isInteger(1) || t.isInteger(32) || t.isInteger(64);
+    };
+    if (!dst || !dst.hasStaticShape() || dst.getEncoding() || !supported(dst.getElementType()))
       return failure();
+    if (isa<arith::ConstantOp>(op)) {
+      auto dense = op->getAttrOfType<DenseElementsAttr>("value");
+      if (!dense || dense.getType() != dst) return failure();
+      OperationState state(op->getLoc(), "stablehlo.constant");
+      state.addTypes({dst}); state.addAttribute("value", dense);
+      rewriter.replaceOp(op, rewriter.create(state)->getResults());
+      return success();
+    }
     if (isa<linalg::FillOp>(op)) {
       if (op->getNumOperands() != 2 || op->getOperand(1).getType() != dst)
         return failure();
       auto constant = op->getOperand(0).getDefiningOp<arith::ConstantOp>();
-      auto value = constant ? dyn_cast<FloatAttr>(constant.getValue()) : FloatAttr();
-      if (!value || value.getType() != dst.getElementType() ||
+      auto value = constant ? dyn_cast<TypedAttr>(constant.getValue()) : TypedAttr();
+      if (!value || !isa<FloatAttr, IntegerAttr>(value) || value.getType() != dst.getElementType() ||
           dst.getNumElements() == 0)
         return failure();
       OperationState state(op->getLoc(), "stablehlo.constant");
@@ -167,7 +177,7 @@ struct V8ElementwisePattern : RewritePattern {
     }
     auto generic = dyn_cast<linalg::GenericOp>(op);
     if (!generic || generic.getNumDpsInits() != 1 ||
-        generic.getNumDpsInputs() < 1 || generic.getNumDpsInputs() > 2 ||
+        generic.getNumDpsInputs() < 1 || generic.getNumDpsInputs() > 3 ||
         generic.getNumLoops() != dst.getRank() ||
         generic.getNumParallelLoops() != dst.getRank())
       return failure();
@@ -177,7 +187,7 @@ struct V8ElementwisePattern : RewritePattern {
     for (Value v : op->getOperands()) {
       auto ty = dyn_cast<RankedTensorType>(v.getType());
       if (!ty || ty.getShape() != dst.getShape() || ty.getEncoding() ||
-          !isa<FloatType>(ty.getElementType()))
+          !supported(ty.getElementType()))
         return failure();
     }
     if (op->getOperand(generic.getNumDpsInputs()).getType() != dst ||
@@ -192,7 +202,20 @@ struct V8ElementwisePattern : RewritePattern {
     StringRef name = scalar.getName().getStringRef();
     StringRef target;
     unsigned arity = 1;
-    if (name == "arith.extf" || name == "arith.truncf")
+    Attribute comparisonDirection, comparisonType;
+    if (name == "arith.cmpi") {
+      arity = 2;
+      auto pred = cast<arith::CmpIOp>(&scalar).getPredicate();
+      using D = stablehlo::ComparisonDirection;
+      if (pred != arith::CmpIPredicate::sle && pred != arith::CmpIPredicate::ne) return failure();
+      comparisonDirection = stablehlo::ComparisonDirectionAttr::get(op->getContext(), pred == arith::CmpIPredicate::sle ? D::LE : D::NE);
+      comparisonType = stablehlo::ComparisonTypeAttr::get(op->getContext(), stablehlo::ComparisonType::SIGNED);
+      target = "stablehlo.compare";
+    } else if (name == "arith.select") { arity = 3; target = "stablehlo.select"; }
+    else if (name == "arith.andi" && dst.getElementType().isInteger(1)) { arity = 2; target = "stablehlo.and"; }
+    else if (name == "arith.extsi" && scalar.getOperand(0).getType().isInteger(32) && dst.getElementType().isInteger(64))
+      target = "stablehlo.convert";
+    else if (name == "arith.extf" || name == "arith.truncf")
       target = "stablehlo.convert";
     else if (name == "arith.negf") target = "stablehlo.negate";
     else if (name == "math.exp") target = "stablehlo.exponential";
@@ -207,6 +230,7 @@ struct V8ElementwisePattern : RewritePattern {
     }
     // Do not discard non-default rounding or fast-math settings.
     for (NamedAttribute attr : scalar.getAttrs()) {
+      if (name == "arith.cmpi" && attr.getName().getValue() == "predicate") continue;
       if (attr.getName().getValue() != "fastmath")
         return failure();
       auto flags = dyn_cast<arith::FastMathFlagsAttr>(attr.getValue());
@@ -231,6 +255,10 @@ struct V8ElementwisePattern : RewritePattern {
     OperationState state(op->getLoc(), target);
     state.addOperands(inputs);
     state.addTypes({dst});
+    if (comparisonDirection) {
+      state.addAttribute("comparison_direction", comparisonDirection);
+      state.addAttribute("compare_type", comparisonType);
+    }
     rewriter.replaceOp(op, rewriter.create(state)->getResults());
     return success();
   }
@@ -256,9 +284,11 @@ struct V8ReductionPattern : RewritePattern {
     if (dst.getShape() != ArrayRef<int64_t>(expected)) return failure();
     Block &b = op->getRegion(0).front();
     if (b.getNumArguments() != 2 || std::distance(b.begin(), b.end()) != 2) return failure();
-    auto add = dyn_cast<arith::AddFOp>(&b.front());
+    Operation *add = &b.front();
+    bool maxNum = isa<arith::MaxNumFOp>(add);
+    if (!maxNum && !isa<arith::AddFOp>(add)) return failure();
     auto yield = dyn_cast<linalg::YieldOp>(b.getTerminator());
-    if (!add || !yield || add->getOperand(0) != b.getArgument(0) || add->getOperand(1) != b.getArgument(1) ||
+    if (!yield || add->getOperand(0) != b.getArgument(0) || add->getOperand(1) != b.getArgument(1) ||
         yield->getNumOperands() != 1 || yield->getOperand(0) != add->getResult(0)) return failure();
     for (NamedAttribute attr : add->getAttrs()) {
       if (attr.getName().getValue() != "fastmath") return failure();
@@ -276,7 +306,9 @@ struct V8ReductionPattern : RewritePattern {
       auto dense = init->getAttrOfType<DenseElementsAttr>("value");
       if (dense && dense.isSplat()) initial = dyn_cast<FloatAttr>(dense.getSplatValue<Attribute>());
     }
-    if (!initial || initial.getType() != src.getElementType() || !initial.getValue().isZero() || initial.getValue().isNegative()) return failure();
+    if (!initial || initial.getType() != src.getElementType() ||
+        (maxNum ? (!initial.getValue().isInfinity() || !initial.getValue().isNegative())
+                : (!initial.getValue().isZero() || initial.getValue().isNegative()))) return failure();
     Location loc = op->getLoc();
     auto scalar = RankedTensorType::get({}, src.getElementType());
     OperationState cs(loc, "stablehlo.constant");
@@ -294,10 +326,30 @@ struct V8ReductionPattern : RewritePattern {
     body->addArgument(scalar, loc);
     OpBuilder builder(rewriter.getContext());
     builder.setInsertionPointToEnd(body);
-    OperationState sum(loc, "stablehlo.add");
-    sum.addOperands({body->getArgument(0), body->getArgument(1)});
-    sum.addTypes({scalar});
-    Value result = builder.create(sum)->getResult(0);
+    Value lhs = body->getArgument(0), rhs = body->getArgument(1);
+    auto binary = [&](StringRef name, Value a, Value b) {
+      OperationState op(loc, name); op.addOperands({a, b}); op.addTypes({scalar});
+      return builder.create(op)->getResult(0);
+    };
+    Value result = binary(maxNum ? "stablehlo.maximum" : "stablehlo.add", lhs, rhs);
+    if (maxNum) {
+      // maxnumf ignores a single NaN; StableHLO maximum propagates it.
+      // Keep numeric semantics rather than silently assuming finite inputs.
+      auto predTy = RankedTensorType::get({}, builder.getI1Type());
+      auto isNan = [&](Value v) {
+        OperationState op(loc, "stablehlo.compare");
+        op.addOperands({v, v}); op.addTypes({predTy});
+        op.addAttribute("comparison_direction", stablehlo::ComparisonDirectionAttr::get(builder.getContext(), stablehlo::ComparisonDirection::NE));
+        op.addAttribute("compare_type", stablehlo::ComparisonTypeAttr::get(builder.getContext(), stablehlo::ComparisonType::FLOAT));
+        return builder.create(op)->getResult(0);
+      };
+      auto select = [&](Value p, Value a, Value b) {
+        OperationState op(loc, "stablehlo.select"); op.addOperands({p, a, b}); op.addTypes({scalar});
+        return builder.create(op)->getResult(0);
+      };
+      result = select(isNan(rhs), lhs, result);
+      result = select(isNan(lhs), rhs, result);
+    }
     OperationState ret(loc, "stablehlo.return");
     ret.addOperands({result});
     builder.create(ret);
