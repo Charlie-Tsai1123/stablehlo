@@ -1,6 +1,7 @@
 #include <vector>
 
 #include "mlir/Dialect/Arith/IR/Arith.h"
+#include "mlir/Dialect/Func/IR/FuncOps.h"
 #include "mlir/Dialect/Linalg/IR/Linalg.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -305,6 +306,49 @@ struct V8ReductionPattern : RewritePattern {
   }
 };
 
+// Rank-reduced row gather. MLIR tensor.gather uses [N,1] coordinates;
+// StableHLO gathers a [1,H] slice and collapses the first slice dimension.
+struct V8EmbeddingGatherPattern : RewritePattern {
+  explicit V8EmbeddingGatherPattern(MLIRContext *ctx)
+      : RewritePattern("tensor.gather", 1, ctx) {}
+  LogicalResult matchAndRewrite(Operation *op, PatternRewriter &rewriter) const override {
+    if (op->getNumOperands() != 2 || op->getNumResults() != 1) return failure();
+    auto table = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+    auto ids = dyn_cast<RankedTensorType>(op->getOperand(1).getType());
+    auto dst = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+    auto dims = op->getAttrOfType<DenseI64ArrayAttr>("gather_dims");
+    auto func = op->getParentOfType<func::FuncOp>();
+    if (!func || !func->getAttrOfType<UnitAttr>("tts.assume_valid_embedding_indices") ||
+        !func->getAttrOfType<UnitAttr>("tts.assume_disjoint_args")) return failure();
+    auto vocab = func->getAttrOfType<IntegerAttr>("tts.embedding_vocab_size");
+    auto indexArg = func->getAttrOfType<IntegerAttr>("tts.embedding_index_arg");
+    if (!table || !ids || !dst || !table.hasStaticShape() || !ids.hasStaticShape() || !dst.hasStaticShape() ||
+        table.getEncoding() || ids.getEncoding() || dst.getEncoding() ||
+        table.getRank() != 2 || ids.getRank() != 2 || dst.getRank() != 2 ||
+        !ids.getElementType().isInteger(64) || !isa<FloatType>(table.getElementType()) ||
+        table.getElementType() != dst.getElementType() || !dims || dims.size() != 1 || dims[0] != 0 ||
+        table.getDimSize(0) <= 0 || table.getDimSize(1) <= 0 || ids.getDimSize(0) <= 0 || ids.getDimSize(1) != 1 ||
+        dst.getDimSize(0) != ids.getDimSize(0) || dst.getDimSize(1) != table.getDimSize(1) ||
+        !vocab || vocab.getInt() != table.getDimSize(0) || !indexArg) return failure();
+    // Check that indices are the original token argument, reshaped only.
+    Operation *reshape = op->getOperand(1).getDefiningOp();
+    if (!reshape || reshape->getNumOperands() != 1 ||
+        (reshape->getName().getStringRef() != "tensor.expand_shape" &&
+         reshape->getName().getStringRef() != "stablehlo.reshape")) return failure();
+    auto arg = dyn_cast<BlockArgument>(reshape->getOperand(0));
+    if (!arg || arg.getOwner() != &func.getBody().front() || indexArg.getInt() != arg.getArgNumber()) return failure();
+    OperationState state(op->getLoc(), "stablehlo.gather");
+    state.addOperands(op->getOperands());
+    state.addTypes({dst});
+    state.addAttribute("dimension_numbers", stablehlo::GatherDimensionNumbersAttr::get(
+        rewriter.getContext(), {1}, {0}, {}, {}, {0}, 1));
+    state.addAttribute("slice_sizes", rewriter.getDenseI64ArrayAttr({1, table.getDimSize(1)}));
+    state.addAttribute("indices_are_sorted", rewriter.getBoolAttr(false));
+    rewriter.replaceOp(op, rewriter.create(state)->getResults());
+    return success();
+  }
+};
+
 struct V8Pass
     : PassWrapper<V8Pass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(V8Pass)
@@ -325,7 +369,7 @@ struct V8Pass
 
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
-    patterns.add<V8Pattern, V8ElementwisePattern, V8ReductionPattern>(&getContext());
+    patterns.add<V8Pattern, V8ElementwisePattern, V8ReductionPattern, V8EmbeddingGatherPattern>(&getContext());
 
     if (failed(applyPatternsGreedily(
             getOperation(), std::move(patterns)))) {
@@ -351,7 +395,7 @@ struct V8Pass
       StringRef name = op->getName().getStringRef();
       if (name.starts_with("tensor.") ||
           name.starts_with("linalg.") || name.starts_with("scf.") ||
-          name.starts_with("tt.") || name.starts_with("tts.") ||
+          name.starts_with("tt.") || name.starts_with("tts.") || name == "cf.assert" ||
           name == "builtin.unrealized_conversion_cast") {
         op->emitError("unsupported V8 conversion: ") << name;
         incomplete = true;
