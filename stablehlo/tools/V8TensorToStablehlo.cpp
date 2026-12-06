@@ -195,6 +195,7 @@ struct V8ElementwisePattern : RewritePattern {
       target = "stablehlo.convert";
     else if (name == "arith.negf") target = "stablehlo.negate";
     else if (name == "math.exp") target = "stablehlo.exponential";
+    else if (name == "math.rsqrt") target = "stablehlo.rsqrt";
     else {
       arity = 2;
       if (name == "arith.addf") target = "stablehlo.add";
@@ -234,6 +235,76 @@ struct V8ElementwisePattern : RewritePattern {
   }
 };
 
+// Static single-input FP sum with a splat initial value. The StableHLO
+// reducer uses rank-zero tensors, not Linalg's scalar block arguments.
+struct V8ReductionPattern : RewritePattern {
+  explicit V8ReductionPattern(MLIRContext *ctx)
+      : RewritePattern(MatchAnyOpTypeTag{}, 1, ctx) {}
+  LogicalResult matchAndRewrite(Operation *op, PatternRewriter &rewriter) const override {
+    if (!isa<linalg::ReduceOp>(op) || op->getNumOperands() != 2 || op->getNumResults() != 1 ||
+        !llvm::hasSingleElement(op->getRegion(0))) return failure();
+    auto src = dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+    auto dst = dyn_cast<RankedTensorType>(op->getResult(0).getType());
+    auto dims = op->getAttrOfType<DenseI64ArrayAttr>("dimensions");
+    if (!src || !dst || !src.hasStaticShape() || !dst.hasStaticShape() || src.getEncoding() || dst.getEncoding() ||
+        !isa<FloatType>(src.getElementType()) || src.getElementType() != dst.getElementType() ||
+        op->getOperand(1).getType() != dst || !dims || dims.size() != 1 ||
+        dims[0] < 0 || dims[0] >= src.getRank()) return failure();
+    SmallVector<int64_t> expected;
+    for (int64_t i = 0; i < src.getRank(); ++i) if (i != dims[0]) expected.push_back(src.getDimSize(i));
+    if (dst.getShape() != ArrayRef<int64_t>(expected)) return failure();
+    Block &b = op->getRegion(0).front();
+    if (b.getNumArguments() != 2 || std::distance(b.begin(), b.end()) != 2) return failure();
+    auto add = dyn_cast<arith::AddFOp>(&b.front());
+    auto yield = dyn_cast<linalg::YieldOp>(b.getTerminator());
+    if (!add || !yield || add->getOperand(0) != b.getArgument(0) || add->getOperand(1) != b.getArgument(1) ||
+        yield->getNumOperands() != 1 || yield->getOperand(0) != add->getResult(0)) return failure();
+    for (NamedAttribute attr : add->getAttrs()) {
+      if (attr.getName().getValue() != "fastmath") return failure();
+      auto flags = dyn_cast<arith::FastMathFlagsAttr>(attr.getValue());
+      if (!flags || flags.getValue() != arith::FastMathFlags::none) return failure();
+    }
+    // The fill can be converted before or after this pattern is visited.
+    Operation *init = op->getOperand(1).getDefiningOp();
+    if (!init) return failure();
+    FloatAttr initial;
+    if (isa<linalg::FillOp>(init) && init->getNumOperands() == 2) {
+      auto c = init->getOperand(0).getDefiningOp<arith::ConstantOp>();
+      if (c) initial = dyn_cast<FloatAttr>(c.getValue());
+    } else if (init->getName().getStringRef() == "stablehlo.constant" || isa<arith::ConstantOp>(init)) {
+      auto dense = init->getAttrOfType<DenseElementsAttr>("value");
+      if (dense && dense.isSplat()) initial = dyn_cast<FloatAttr>(dense.getSplatValue<Attribute>());
+    }
+    if (!initial || initial.getType() != src.getElementType() || !initial.getValue().isZero() || initial.getValue().isNegative()) return failure();
+    Location loc = op->getLoc();
+    auto scalar = RankedTensorType::get({}, src.getElementType());
+    OperationState cs(loc, "stablehlo.constant");
+    cs.addTypes({scalar});
+    Attribute attr = initial;
+    cs.addAttribute("value", DenseElementsAttr::get(scalar, ArrayRef<Attribute>{attr}));
+    Value z = rewriter.create(cs)->getResult(0);
+    OperationState state(loc, "stablehlo.reduce");
+    state.addOperands({op->getOperand(0), z});
+    state.addTypes({dst});
+    state.addAttribute("dimensions", dims);
+    auto *body = new Block();
+    state.addRegion()->push_back(body);
+    body->addArgument(scalar, loc);
+    body->addArgument(scalar, loc);
+    OpBuilder builder(rewriter.getContext());
+    builder.setInsertionPointToEnd(body);
+    OperationState sum(loc, "stablehlo.add");
+    sum.addOperands({body->getArgument(0), body->getArgument(1)});
+    sum.addTypes({scalar});
+    Value result = builder.create(sum)->getResult(0);
+    OperationState ret(loc, "stablehlo.return");
+    ret.addOperands({result});
+    builder.create(ret);
+    rewriter.replaceOp(op, rewriter.create(state)->getResults());
+    return success();
+  }
+};
+
 struct V8Pass
     : PassWrapper<V8Pass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(V8Pass)
@@ -254,7 +325,7 @@ struct V8Pass
 
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
-    patterns.add<V8Pattern, V8ElementwisePattern>(&getContext());
+    patterns.add<V8Pattern, V8ElementwisePattern, V8ReductionPattern>(&getContext());
 
     if (failed(applyPatternsGreedily(
             getOperation(), std::move(patterns)))) {
