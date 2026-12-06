@@ -6,6 +6,7 @@
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/APInt.h"
 #include <iterator>
 #include "mlir/IR/BuiltinTypes.h"
 #include "mlir/IR/OperationSupport.h"
@@ -215,10 +216,14 @@ struct V8ElementwisePattern : RewritePattern {
     else if (name == "arith.andi" && dst.getElementType().isInteger(1)) { arity = 2; target = "stablehlo.and"; }
     else if (name == "arith.extsi" && scalar.getOperand(0).getType().isInteger(32) && dst.getElementType().isInteger(64))
       target = "stablehlo.convert";
+    else if (name == "arith.sitofp" && scalar.getOperand(0).getType().isInteger(32) && dst.getElementType().isF32())
+      target = "stablehlo.convert";
     else if (name == "arith.extf" || name == "arith.truncf")
       target = "stablehlo.convert";
     else if (name == "arith.negf") target = "stablehlo.negate";
     else if (name == "math.exp") target = "stablehlo.exponential";
+    else if (name == "math.sin") target = "stablehlo.sine";
+    else if (name == "math.cos") target = "stablehlo.cosine";
     else if (name == "math.rsqrt") target = "stablehlo.rsqrt";
     else {
       arity = 2;
@@ -401,6 +406,56 @@ struct V8EmbeddingGatherPattern : RewritePattern {
   }
 };
 
+// Static, rank-reduced flat gather. The coordinates must be an actual dense
+// integer constant and every coordinate must be in bounds. No runtime
+// contract is used to justify an arbitrary gather index.
+struct V8StaticFlatGatherPattern : RewritePattern {
+  explicit V8StaticFlatGatherPattern(MLIRContext *ctx)
+      : RewritePattern("tensor.gather", 2, ctx) {}
+  LogicalResult matchAndRewrite(Operation *op, PatternRewriter &rewriter) const override {
+    if (op->getNumOperands()!=2 || op->getNumResults()!=1) return failure();
+    auto src=dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+    auto ids=dyn_cast<RankedTensorType>(op->getOperand(1).getType());
+    auto dst=dyn_cast<RankedTensorType>(op->getResult(0).getType());
+    auto dims=op->getAttrOfType<DenseI64ArrayAttr>("gather_dims");
+    auto *c=op->getOperand(1).getDefiningOp();
+    if (!src || !ids || !dst || !src.hasStaticShape() || !ids.hasStaticShape() || !dst.hasStaticShape() ||
+        src.getEncoding() || ids.getEncoding() || dst.getEncoding() || src.getRank()!=1 || ids.getRank()!=2 ||
+        dst.getRank()!=1 || !ids.getElementType().isInteger(32) || !isa<FloatType>(src.getElementType()) ||
+        src.getElementType()!=dst.getElementType() || src.getDimSize(0)<=0 || dst.getDimSize(0)<=0 ||
+        ids.getDimSize(0)!=dst.getDimSize(0) || ids.getDimSize(1)!=1 || !dims || dims.size()!=1 || dims[0]!=0 ||
+        !c || (c->getName().getStringRef()!="arith.constant" && c->getName().getStringRef()!="stablehlo.constant")) return failure();
+    auto values=c->getAttrOfType<DenseIntElementsAttr>("value");
+    if (!values || values.getType()!=ids) return failure();
+    for (const llvm::APInt &v:values.getValues<llvm::APInt>())
+      if (v.getSExtValue()<0 || v.getSExtValue()>=src.getDimSize(0)) return failure();
+    OperationState state(op->getLoc(),"stablehlo.gather");
+    state.addOperands(op->getOperands()); state.addTypes({dst});
+    state.addAttribute("dimension_numbers",stablehlo::GatherDimensionNumbersAttr::get(
+        rewriter.getContext(), {}, {0}, {}, {}, {0}, 1));
+    state.addAttribute("slice_sizes",rewriter.getDenseI64ArrayAttr({1}));
+    state.addAttribute("indices_are_sorted",rewriter.getBoolAttr(false));
+    rewriter.replaceOp(op,rewriter.create(state)->getResults()); return success();
+  }
+};
+
+// Masked gathers are emitted with safe coordinates and a tensor select.
+struct V8TensorSelectPattern : RewritePattern {
+  explicit V8TensorSelectPattern(MLIRContext *ctx)
+      : RewritePattern("arith.select", 1, ctx) {}
+  LogicalResult matchAndRewrite(Operation *op, PatternRewriter &rewriter) const override {
+    if (op->getNumOperands()!=3 || op->getNumResults()!=1) return failure();
+    auto dst=dyn_cast<RankedTensorType>(op->getResult(0).getType());
+    auto mask=dyn_cast<RankedTensorType>(op->getOperand(0).getType());
+    if (!dst || !mask || !dst.hasStaticShape() || !mask.hasStaticShape() || dst.getEncoding() || mask.getEncoding() ||
+        !isa<FloatType>(dst.getElementType()) || !mask.getElementType().isInteger(1) || mask.getShape()!=dst.getShape() ||
+        op->getOperand(1).getType()!=dst || op->getOperand(2).getType()!=dst) return failure();
+    OperationState state(op->getLoc(),"stablehlo.select");
+    state.addOperands(op->getOperands()); state.addTypes({dst});
+    rewriter.replaceOp(op,rewriter.create(state)->getResults()); return success();
+  }
+};
+
 struct V8Pass
     : PassWrapper<V8Pass, OperationPass<ModuleOp>> {
   MLIR_DEFINE_EXPLICIT_INTERNAL_INLINE_TYPE_ID(V8Pass)
@@ -421,7 +476,7 @@ struct V8Pass
 
   void runOnOperation() override {
     RewritePatternSet patterns(&getContext());
-    patterns.add<V8Pattern, V8ElementwisePattern, V8ReductionPattern, V8EmbeddingGatherPattern>(&getContext());
+    patterns.add<V8Pattern, V8ElementwisePattern, V8ReductionPattern, V8EmbeddingGatherPattern, V8StaticFlatGatherPattern, V8TensorSelectPattern>(&getContext());
 
     if (failed(applyPatternsGreedily(
             getOperation(), std::move(patterns)))) {
